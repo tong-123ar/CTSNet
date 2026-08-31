@@ -9,10 +9,10 @@ import torch
 
 class GaborConv2d(nn.Module):
     """
-    Learnable Gabor Convolution (LGC) layer.
-    Restriction: input channel must be 1.
-    The parameters of Gabor filter bank (sigma, gamma, frequency) are learnable,
-    while orientation theta and phase psi are fixed during training.
+    Learnable Gabor Convolution (LGC) layer for palmprint texture extraction.
+    Input is restricted to single‑channel grayscale images.
+    Gabor filter hyper‑parameters including sigma, gamma and central frequency are optimizable during training.
+    Orientation theta and phase psi remain fixed and are not updated by back‑propagation.
     """
     def __init__(self, channel_in, channel_out, kernel_size, stride=1, padding=0, init_ratio=1):
         super(GaborConv2d, self).__init__()
@@ -23,26 +23,26 @@ class GaborConv2d(nn.Module):
         self.padding = padding
         self.init_ratio = init_ratio if init_ratio > 0 else 1.0
 
-        # Initial hyper‑parameters scaled by init_ratio
+        # Initialize Gabor hyper‑parameters scaled by the given ratio
         self._SIGMA = 9.2 * self.init_ratio
         self._FREQ = 0.057 / self.init_ratio
         self._GAMMA = 2.0
 
-        # Learnable Gabor parameters
+        # Learnable Gabor kernel parameters
         self.gamma = nn.Parameter(torch.FloatTensor([self._GAMMA]), requires_grad=True)
         self.sigma = nn.Parameter(torch.FloatTensor([self._SIGMA]), requires_grad=True)
-        # Fixed orientation: evenly sampled within [0, pi]
+        # Orientations uniformly sampled over [0, π], kept fixed
         self.theta = nn.Parameter(
             torch.FloatTensor(torch.arange(0, channel_out).float()) * math.pi / channel_out,
             requires_grad=False
         )
         self.f = nn.Parameter(torch.FloatTensor([self._FREQ]), requires_grad=True)
         self.psi = nn.Parameter(torch.FloatTensor([0]), requires_grad=False)
-        self.kernel = 0  # cache generated gabor kernel for visualization
+        self.kernel = 0  # Cache dynamically generated Gabor bank for visualization debugging
 
     def genGaborBank(self, kernel_size, channel_in, channel_out, sigma, gamma, theta, f, psi):
         """
-        Generate learnable Gabor filter bank.
+        Dynamically generate a bank of learnable 2D Gabor filters.
         Returns:
             gb: torch.Tensor, shape [channel_out, channel_in, kernel_size, kernel_size]
         """
@@ -59,23 +59,23 @@ class GaborConv2d(nn.Module):
         x = x.float().to(sigma.device)
         y = y.float().to(sigma.device)
 
-        # Rotate coordinate according to theta
+        # Coordinate rotation corresponding to Gabor orientation theta
         x_theta = x * torch.cos(theta.view(-1, 1, 1, 1)) + y * torch.sin(theta.view(-1, 1, 1, 1))
         y_theta = -x * torch.sin(theta.view(-1, 1, 1, 1)) + y * torch.cos(theta.view(-1, 1, 1, 1))
 
-        # Gabor formula: Gaussian envelope multiplied by cosine carrier
+        # Gabor function: Gaussian envelope modulated by cosine carrier
         gb = -torch.exp(
             -0.5 * ((gamma * x_theta) ** 2 + y_theta ** 2) / (8 * sigma.view(-1, 1, 1, 1) ** 2)) \
             * torch.cos(2 * math.pi * f.view(-1, 1, 1, 1) * x_theta + psi.view(-1, 1, 1, 1))
-        gb = gb - gb.mean(dim=[2, 3], keepdim=True)  # zero‑mean normalization
+        gb = gb - gb.mean(dim=[2, 3], keepdim=True)  # Zero‑mean normalization for filter bank
         return gb
 
     def forward(self, x):
         """
         Args:
-            x: input grayscale feature, shape [B, 1, H, W]
+            x: input grayscale palmprint feature, shape [B, 1, H, W]
         Returns:
-            out: convolution output, shape [B, channel_out, H', W']
+            out: convolution response map, shape [B, channel_out, H', W']
         """
         kernel = self.genGaborBank(self.kernel_size, self.channel_in, self.channel_out,
                                    self.sigma, self.gamma, self.theta, self.f, self.psi)
@@ -86,7 +86,7 @@ class GaborConv2d(nn.Module):
 
 class SELayer(nn.Module):
     """
-    Squeeze‑and‑Excitation attention module for channel‑wise feature recalibration.
+    Squeeze‑and‑Excitation attention module, performs adaptive channel‑wise feature recalibration.
     """
     def __init__(self, channel, reduction=1):
         super(SELayer, self).__init__()
@@ -103,7 +103,7 @@ class SELayer(nn.Module):
         Args:
             x: input feature map [B, C, H, W]
         Returns:
-            x: attention‑weighted feature map [B, C, H, W]
+            x: attention‑reweighted feature map [B, C, H, W]
         """
         b, c, _, _ = x.size()
         y = self.avg_pool(x).view(b, c)
@@ -113,19 +113,20 @@ class SELayer(nn.Module):
 
 class CompetitiveBlock(nn.Module):
     """
-    Competitive Block (CB): Learnable Gabor Conv + multi‑dimensional soft‑argmax competitive response + downstream conv head.
-    If if_second=True, apply two‑stack Gabor stream and output deeper competitive feature map.
+    Competitive Block (CB): Learnable Gabor convolution followed by multi‑dimensional soft‑argmax competitive response,
+    then compact convolutional head for feature aggregation.
+    When if_second is True, a stacked second‑stage Gabor branch is enabled to extract deeper competitive texture representations.
 
     Args:
-        channel_in: input channel, must be 1 for grayscale palmprint input
-        n_competitor: number of Gabor filter channels (competitor count)
+        channel_in: number of input channels, must be 1 for single‑channel palmprint input
+        n_competitor: number of parallel Gabor filter channels acting as texture competitors
         ksize: kernel size of Gabor convolution
-        stride: gabor conv stride
-        padding: gabor conv padding
-        init_ratio: scaling factor for initial Gabor hyper‑parameters
-        o1: intermediate output channel dimension
+        stride: stride for Gabor convolution
+        padding: padding for Gabor convolution
+        init_ratio: scaling coefficient for initial Gabor hyper‑parameters
+        o1: intermediate channel dimension inside block
         o2: final output channel dimension of this block
-        if_second: enable second‑stage stacked Gabor branch
+        if_second: toggle stacked second‑stage Gabor processing branch
     """
     def __init__(self, channel_in, n_competitor, ksize, stride, padding,
                  init_ratio=1, o1=32, o2=24, if_second=False):
@@ -135,8 +136,8 @@ class CompetitiveBlock(nn.Module):
         self.channel_in = 1
         self.n_competitor = n_competitor
         self.init_ratio = init_ratio
-        self.weight_chan = 0.5       # weight for channel‑dimension softmax
-        self.weight_spa = (1-self.weight_chan)/2  # weight for spatial‑dim softmax (H,W)
+        self.weight_chan = 0.5       # Weight assigned to channel‑dimension softmax competitive response
+        self.weight_spa = (1-self.weight_chan)/2  # Weight assigned to spatial‑dimension (H,W) softmax responses
 
         self.gabor_conv2d_1 = GaborConv2d(
             channel_in=1, channel_out=n_competitor,
@@ -146,7 +147,7 @@ class CompetitiveBlock(nn.Module):
             channel_in=n_competitor, channel_out=n_competitor,
             kernel_size=ksize, stride=1, padding=ksize//2, init_ratio=init_ratio
         )
-        # Soft‑argmax along different dimensions for competitive response
+        # Soft‑argmax operations over different dimensions to produce competitive response maps
         self.argmax = nn.Softmax(dim=1)
         self.argmax_x = nn.Softmax(dim=2)
         self.argmax_y = nn.Softmax(dim=3)
@@ -162,15 +163,15 @@ class CompetitiveBlock(nn.Module):
     def forward(self, x):
         """
         Args:
-            x: input grayscale palmprint [B, 1, H, W]
+            x: input grayscale palmprint image [B, 1, H, W]
         Returns:
-            output: compressed feature map from competitive branch
+            output: compressed texture feature map generated by competitive branch
         """
         x = self.gabor_conv2d_1(x)
         x1_1 = self.argmax(x)
         x1_2 = self.argmax_x(x)
         x1_3 = self.argmax_y(x)
-        # Fuse multi‑dimension competitive responses
+        # Fuse competitive responses computed along multiple dimensions
         x_1 = self.weight_chan * x1_1 + self.weight_spa * (x1_2 + x1_3)
         x_1 = self.se1(x_1)
 
@@ -193,17 +194,17 @@ class CompetitiveBlock(nn.Module):
 
 
 def pair(t):
-    """Convert scalar to tuple (t,t), keep original if input is tuple."""
+    """Convert scalar value to tuple (t, t); return original tuple if input is already tuple."""
     return t if isinstance(t, tuple) else (t, t)
 
 
 class FeedForward(nn.Module):
     """
-    Transformer Feed‑Forward MLP block with LayerNorm, GELU activation and dropout.
+    Transformer feed‑forward MLP sub‑module, composed of LayerNorm, GELU activation and dropout layers.
 
     Args:
-        dim: input feature dimension
-        dim_for_mlp: hidden dimension inside MLP
+        dim: input token feature dimension
+        dim_for_mlp: hidden feature dimension inside MLP
         dropout: dropout probability
     """
     def __init__(self, dim, dim_for_mlp, dropout=0.1):
@@ -228,12 +229,12 @@ class FeedForward(nn.Module):
 
 class Attention(nn.Module):
     """
-    Multi‑head self‑attention block for Vision Transformer.
+    Multi‑head self‑attention block adopted for vision transformer.
 
     Args:
-        dim: token embedding dimension
-        heads: number of attention heads
-        dim_for_head: feature dimension per single head
+        dim: embedding dimension of input tokens
+        heads: number of parallel attention heads
+        dim_for_head: feature dimension for each single attention head
         dropout: dropout probability
     """
     def __init__(self, dim, heads, dim_for_head, dropout=0.1):
@@ -262,9 +263,9 @@ class Attention(nn.Module):
     def forward(self, x):
         """
         Args:
-            x: sequence tokens, shape [B, N, dim]
+            x: input token sequence, shape [B, N, dim]
         Returns:
-            out: attention output sequence, shape [B, N, dim]
+            out: output sequence after self‑attention computation, shape [B, N, dim]
         """
         x = self.norm(x)
         qkv = self.to_qkv(x).chunk(3, dim=-1)
@@ -281,14 +282,14 @@ class Attention(nn.Module):
 
 class Transformer(nn.Module):
     """
-    Transformer encoder stack: stacked multi‑head attention + feed‑forward with residual connections.
+    Transformer encoder stack: stacked multi‑head self‑attention and feed‑forward blocks with residual connections.
 
     Args:
         dim: token embedding dimension
-        depth: number of transformer encoder layers
+        depth: number of stacked transformer encoder layers
         heads: number of attention heads
-        dim_for_head: dimension per attention head
-        dim_for_mlp: hidden dimension of feed‑forward module
+        dim_for_head: feature dimension per attention head
+        dim_for_mlp: hidden dimension of feed‑forward sub‑module
         dropout: dropout probability
     """
     def __init__(self, dim, depth, heads, dim_for_head, dim_for_mlp, dropout=0.1):
@@ -314,7 +315,7 @@ class Transformer(nn.Module):
         Args:
             x: input token sequence [B, N, dim]
         Returns:
-            x: encoded token sequence [B, N, dim]
+            x: encoded token sequence after transformer encoder [B, N, dim]
         """
         for attn, ff in self.layers:
             x = attn(x) + x
@@ -324,22 +325,22 @@ class Transformer(nn.Module):
 
 class ViT(nn.Module):
     """
-    Vision Transformer module for processing 2‑D feature maps.
-    This variant discards CLS token and returns full patch token sequence for downstream usage.
+    Vision Transformer variant for processing intermediate 2D feature maps.
+    This implementation discards the CLS token and returns complete patch token sequence for downstream feature aggregation.
 
     Args:
         image_size: spatial resolution of input feature map
         patch_size: patch partition size
-        channels: input feature map channel count
-        num_classes: placeholder, not used in this feature‑extraction variant
-        depth: transformer encoder layer count
-        heads: number of multi‑attention heads
+        channels: channel count of input feature map
+        num_classes: placeholder argument, unused for pure feature extraction workflow
+        depth: number of transformer encoder layers
+        heads: number of multi‑head attention heads
         dim: patch embedding dimension
-        dim_for_head: per‑head dimension
-        dim_for_mlp: mlp hidden dimension
-        pool: pooling mode, kept for interface compatibility
-        dropout: transformer dropout rate
-        emb_dropout: embedding dropout rate
+        dim_for_head: feature dimension for each attention head
+        dim_for_mlp: hidden dimension inside feed‑forward MLP
+        pool: pooling mode argument, reserved for interface compatibility
+        dropout: transformer internal dropout probability
+        emb_dropout: dropout probability applied after patch embedding
     """
     def __init__(self, *, image_size, patch_size, channels, num_classes, depth, heads,
                  dim, dim_for_head, dim_for_mlp, pool='cls', dropout=0.1, emb_dropout=0.1):
@@ -390,14 +391,14 @@ class ViT(nn.Module):
     def forward(self, feature_tensor):
         """
         Args:
-            feature_tensor: input feature map [B, C, H, W]
+            feature_tensor: input 2D feature map [B, C, H, W]
         Returns:
-            feature_tensor_for_vit: full patch token sequence, shape [B, num_patches, dim]
+            feature_tensor_for_vit: full sequence of patch embeddings, shape [B, num_patches, dim]
         """
         feature_tensor_for_vit = self.to_patch_embedding(feature_tensor)
         b, n, _ = feature_tensor_for_vit.shape
 
-        # Omit CLS token, use patch‑only positional embedding
+        # Skip CLS token, only apply positional encoding to patch tokens
         feature_tensor_for_vit += self.pos_embedding[:, :n]
         feature_tensor_for_vit = self.dropout(feature_tensor_for_vit)
         feature_tensor_for_vit = self.transformer(feature_tensor_for_vit)
@@ -407,15 +408,15 @@ class ViT(nn.Module):
 
 class ArcMarginProduct(nn.Module):
     """
-    ArcFace angular margin classification head.
+    ArcFace angular margin classification head for identity recognition.
     Reference: ArcFace: Additive Angular Margin Loss for Deep Face Recognition.
 
     Args:
-        in_features: input embedding dimension
-        out_features: number of identity classes
-        s: feature scaling norm
-        m: angular margin penalty
-        easy_margin: easy margin switch for numerical stability
+        in_features: dimension of input feature embedding
+        out_features: total number of identity classes
+        s: feature norm scaling factor
+        m: angular margin penalty term
+        easy_margin: enable easy‑margin strategy for numerical stability under large angles
     """
     def __init__(self, in_features, out_features, s=30.0, m=0.50, easy_margin=False):
         super(ArcMarginProduct, self).__init__()
@@ -434,10 +435,10 @@ class ArcMarginProduct(nn.Module):
     def forward(self, input, label=None):
         """
         Args:
-            input: embedding vector [B, in_features]
-            label: ground‑truth identity label, required for training; set None for inference
+            input: feature embedding vector [B, in_features]
+            label: ground‑truth identity label; must be provided for training, set to None for inference
         Returns:
-            output: scaled logits
+            output: scaled angular margin logits
         """
         if self.training:
             assert label is not None
@@ -461,30 +462,30 @@ class ArcMarginProduct(nn.Module):
 
 class CTSNet(nn.Module):
     """
-    CTSNet: Multi‑branch competitive texture network with learnable Gabor blocks and ViT branch for palmprint recognition.
-    Three CompetitiveBlock branches extract multi‑scale texture features, fused with sample‑adaptive attention weights,
-    followed by ArcMargin classification head.
+    CTSNet: Multi‑branch Competitive Texture Network combining learnable Gabor blocks and vision transformer for palmprint recognition.
+    Three multi‑scale CompetitiveBlock branches extract texture cues, whose outputs are fused via sample‑adaptive attention weights.
+    ArcMarginProduct is attached as the classification head for identity discrimination.
 
     Args:
-        num_classes: total identity classes for training
+        num_classes: total number of identity categories for training
     """
     def __init__(self, num_classes):
         super().__init__()
         self.num_classes = num_classes
 
-        # Multi‑scale Competitive Block branches
+        # Multi‑scale competitive texture extraction branches
         self.cb1 = CompetitiveBlock(channel_in=1, n_competitor=9, ksize=35, stride=3, padding=0, init_ratio=1)
         self.cb2 = CompetitiveBlock(channel_in=1, n_competitor=36, ksize=17, stride=3, padding=0, init_ratio=0.5, if_second=True)
         self.cb3 = CompetitiveBlock(channel_in=1, n_competitor=18, ksize=7, stride=3, padding=0, init_ratio=0.25, if_second=True)
 
-        # Vision Transformer branch for cb1 feature map
+        # Vision transformer branch processes feature map output from cb1
         self.vit1 = ViT(
             image_size=7, patch_size=1, channels=24, num_classes=num_classes,
             depth=2, heads=16, dim=512, dim_for_head=64, dim_for_mlp=384,
             dropout=0.1, emb_dropout=0.1
         )
 
-        # Projection layers unify each branch output to 1024‑dim
+        # Projection layers unify feature dimension of each branch to 1024‑dimensional space
         self.fc1 = nn.Linear(25088, 1024)
         self.fc2 = nn.Linear(6936, 1024)
         self.fc3 = nn.Linear(7776, 1024)
@@ -494,13 +495,13 @@ class CTSNet(nn.Module):
 
     def _forward_shared(self, x):
         """
-        Shared feature extraction pipeline, no classification head.
-        Returns sample‑adaptive fused feature vector before dropout and ArcMargin.
+        Shared feature extraction sub‑routine without classification head.
+        Returns sample‑adaptive fused feature vector before dropout and ArcMargin head.
 
         Args:
-            x: input grayscale palmprint [B, 1, 128, 128]
+            x: input grayscale palmprint image [B, 1, 128, 128]
         Returns:
-            feat_concat: fused feature representation [B, 1024]
+            feat_concat: fused discriminative feature representation [B, 1024]
         """
         x1_1 = self.cb1(x)
         x2 = self.cb2(x)
@@ -509,20 +510,20 @@ class CTSNet(nn.Module):
         x3 = x3.view(x3.shape[0], -1)
         x2 = x2.view(x2.shape[0], -1)
 
-        # Feed cb1 feature map into ViT and flatten token sequence
+        # Feed feature map from cb1 into ViT and flatten patch token sequence
         x1_1 = self.vit1(x1_1)
         x1_1 = x1_1.view(x1_1.shape[0], -1)
 
-        # Project each branch to unified 1024 dimension
+        # Project features from three branches into unified 1024‑dim space
         x1 = x1_1
         x1 = self.fc1(x1)
         x2 = self.fc2(x2)
         x3 = self.fc3(x3)
 
-        # Sample‑adaptive competitive weight fusion across three branches
+        # Sample‑aware adaptive weight fusion over multi‑branch outputs
         stacked = torch.stack([x1, x2, x3], dim=1)  # [B,3,1024]
         score = stacked.mean(dim=-1)                # [B,3]
-        attn = F.softmax(score, dim=-1)             # adaptive weight per sample
+        attn = F.softmax(score, dim=-1)             # Dynamic weight computed per sample
         attn = attn.unsqueeze(-1)                   # [B,3,1]
         feat_concat = (stacked * attn).sum(dim=1)
 
@@ -530,14 +531,14 @@ class CTSNet(nn.Module):
 
     def forward(self, x, labels=None):
         """
-        Training‑time forward pass.
+        Forward pass for training phase.
 
         Args:
-            x: input palmprint batch [B,1,128,128]
-            labels: ground‑truth identity labels, required for training mode
+            x: input palmprint image batch [B,1,128,128]
+            labels: ground‑truth identity labels, mandatory when training mode is enabled
         Returns:
-            logits: arcface angular margin logits
-            feat: raw unfused feature vector before normalization
+            logits: angular margin logits produced by ArcFace head
+            feat: raw feature vector before normalization and classification
         """
         feat = self._forward_shared(x)
         feat = self.drop(feat)
@@ -546,12 +547,12 @@ class CTSNet(nn.Module):
 
     def get_embedding(self, x):
         """
-        Evaluation / inference interface. Return L2‑normalized embedding for palmprint matching.
+        Inference / evaluation interface. Return L2‑normalized embedding for palmprint matching tasks.
 
         Args:
-            x: input palmprint batch [B,1,128,128]
+            x: input palmprint image batch [B,1,128,128]
         Returns:
-            feat: L2 normalized embedding [B,1024]
+            feat: L2‑normalized feature embedding [B,1024]
         """
         with torch.no_grad():
             feat = self._forward_shared(x)
@@ -561,41 +562,41 @@ class CTSNet(nn.Module):
 
 if __name__ == "__main__":
     """
-    Main test routine: validate forward pass shape consistency for CTSNet.
-    Test cases: batch inference, single‑sample inference, train‑mode forward.
+    Self‑contained test entry: validate tensor shape consistency of CTSNet forward flow.
+    Test suites include batch‑wise inference, single‑sample inference and training‑mode forward computation.
     """
     import torch
     DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {DEVICE}")
 
-    # Build model
+    # Instantiate model
     model = CTSNet(num_classes=600).to(DEVICE)
     model.train()
 
-    # Dummy input: batch=4, single‑channel grayscale palmprint 128×128
+    # Dummy input: batch size = 4, single‑channel grayscale palmprint of resolution 128×128
     batch_size = 4
     dummy_img = torch.randn(batch_size, 1, 128, 128).to(DEVICE)
     dummy_labels = torch.randint(0, 600, (batch_size,)).to(DEVICE)
 
-    # 1. Training forward (with label, output ArcFace logits + raw feature)
+    # 1. Training‑style forward (feed labels, output ArcFace logits and raw feature)
     with torch.no_grad():
         logits, feat_raw = model(dummy_img, dummy_labels)
     print("="*60)
     print(f"Train branch logits shape: {logits.shape}")
     print(f"Raw feature feat_raw shape: {feat_raw.shape}")
 
-    # 2. Evaluation interface get_embedding (use this in validation/test)
+    # 2. Evaluation‑mode embedding extraction (used for validation and test phase)
     emb_norm = model.get_embedding(dummy_img)
     print(f"Evaluation normalized embedding shape: {emb_norm.shape}")
     print(f"L2 norm check (sample 0): {torch.norm(emb_norm[0], p=2).item():.4f}")
 
-    # 3. Single image test (simulate single sample from DataLoader)
+    # 3. Single image forward test (simulate individual sample loaded from dataloader)
     single_img = torch.randn(1, 1, 128, 128).to(DEVICE)
     single_emb = model.get_embedding(single_img)
     print("-"*60)
     print(f"Single image normalized feature shape: {single_emb.shape}")
 
-    # 4. Train mode forward (dropout enabled)
+    # 4. Train‑mode forward with dropout activated
     model.train()
     logits_train, feat_train = model(dummy_img, dummy_labels)
     print("-"*60)
