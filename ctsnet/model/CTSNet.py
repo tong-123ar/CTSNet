@@ -599,4 +599,4 @@ if __name__ == "__main__":
     # 4. Train‑mode forward with dropout activated
     model.train()
     logits_train, feat_train = model(dummy_img, dummy_labels)
-    print("-"*60)
+
