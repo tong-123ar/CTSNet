@@ -2,8 +2,9 @@ import torch
 from torch import nn, einsum
 from einops import rearrange, repeat
 import torch.utils.checkpoint as checkpoint
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
-
+# 修复timm弃用警告，替换导入
+from timm.layers import DropPath, to_2tuple, trunc_normal_
+import torch.nn.functional as F
 
 class Mlp(nn.Module):
     def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.ReLU6, drop=0., stride=False):
@@ -49,7 +50,7 @@ class Attention(nn.Module):
             # get pair-wise relative position index for each token inside the window
             coords_h = torch.arange(self.ws)
             coords_w = torch.arange(self.ws)
-            coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # 2, Wh, Ww
+            coords = torch.stack(torch.meshgrid([coords_h, coords_w], indexing="ij"))  # 增加indexing消除meshgrid警告
             coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww
             relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, Wh*Ww, Wh*Ww
             relative_coords = relative_coords.permute(1, 2, 0).contiguous()  # Wh*Ww, Wh*Ww, 2
@@ -60,7 +61,6 @@ class Attention(nn.Module):
             self.register_buffer("relative_position_index", relative_position_index)
 
             trunc_normal_(self.relative_position_bias_table, std=.02)
-            # print('The relative_pos_embedding is used')
 
     def forward(self, x):
         b, c, h, w = x.shape
@@ -86,7 +86,7 @@ class Attention(nn.Module):
             out = rearrange(out, '(b hh ww) h (ws1 ws2) d -> b (h d) (ws1 hh) (ws2 ww)', h=self.num_heads, b=b, hh=h//self.ws, ws1=self.ws, ws2=self.ws)
         else:
             out = rearrange(out, '(b hh ww) h (ws1 ws2) d -> b (h d) (hh ws1) (ww ws2)', h=self.num_heads, b=b, hh=h//self.ws, ws1=self.ws, ws2=self.ws)
- 
+
         out = self.proj(out)
         out = self.proj_drop(out)
 
@@ -98,7 +98,7 @@ class Block(nn.Module):
         super().__init__()
         self.norm1 = norm_layer(dim)
         self.attn = Attention(
-            dim, num_heads=num_heads, window_size=window_size, shuffle=shuffle, qkv_bias=qkv_bias, qk_scale=qk_scale, 
+            dim, num_heads=num_heads, window_size=window_size, shuffle=shuffle, qkv_bias=qkv_bias, qk_scale=qk_scale,
             attn_drop=attn_drop, proj_drop=drop, relative_pos_embedding=relative_pos_embedding)
         self.local = nn.Conv2d(dim, dim, window_size, 1, window_size//2, groups=dim, bias=qkv_bias)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
@@ -106,7 +106,6 @@ class Block(nn.Module):
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, out_features=out_dim, act_layer=act_layer, drop=drop, stride=stride)
         self.norm3 = norm_layer(dim)
-        # print("input dim={}, output dim={}, stride={}, expand={}, num_heads={}".format(dim, out_dim, stride, shuffle, num_heads))
 
     def forward(self, x):
         x = x + self.drop_path(self.attn(self.norm1(x)))
@@ -152,14 +151,14 @@ class StageModule(nn.Module):
                       qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop, attn_drop=attn_drop, drop_path=drop_path,
                       relative_pos_embedding=relative_pos_embedding),
                 Block(dim=out_dim, out_dim=out_dim, num_heads=num_heads, window_size=window_size, shuffle=shuffle, mlp_ratio=mlp_ratio,
-                      qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop, attn_drop=attn_drop, drop_path=drop_path, 
+                      qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop, attn_drop=attn_drop, drop_path=drop_path,
                       relative_pos_embedding=relative_pos_embedding)
             ]))
 
     def forward(self, x):
         if self.patch_partition:
             x = self.patch_partition(x)
-            
+
         for regular_block, shifted_block in self.layers:
             x = regular_block(x)
             x = shifted_block(x)
@@ -185,14 +184,24 @@ class PatchEmbedding(nn.Module):
         x = self.conv3(self.conv2(self.conv1(x)))
         return x
 
+def get_sinusoid_encoding(n_position, d_hid):
+    ''' Sinusoid position encoding table '''
+    def get_position_angle_vec(position):
+        return [position / torch.pow(torch.tensor(10000), 2 * (hid_j // 2) / d_hid) for hid_j in range(d_hid)]
+
+    sinusoid_table = torch.FloatTensor([get_position_angle_vec(pos) for pos in range(n_position)])
+    sinusoid_table[:, 0::2] = torch.sin(sinusoid_table[:, 0::2])  # dim 2i
+    sinusoid_table[:, 1::2] = torch.cos(sinusoid_table[:, 1::2])  # dim 2i+1
+    return sinusoid_table
+
 
 class ShuffleTransformer(nn.Module):
-    def __init__(self, img_size=224, in_chans=3, num_classes=1000, token_dim=32, embed_dim=96, mlp_ratio=4., layers=[2,2,6,2], num_heads=[3,6,12,24], 
-                relative_pos_embedding=True, shuffle=True, window_size=7, qkv_bias=False, qk_scale=None, drop_rate=0., attn_drop_rate=0., drop_path_rate=0., 
+    def __init__(self, img_size=224, in_chans=3, num_classes=1000, token_dim=32, embed_dim=96, mlp_ratio=4., layers=[2,2,6,2], num_heads=[3,6,12,24],
+                relative_pos_embedding=True, shuffle=True, window_size=7, qkv_bias=False, qk_scale=None, drop_rate=0., attn_drop_rate=0., drop_path_rate=0.,
                 has_pos_embed=False, **kwargs):
         super().__init__()
         self.num_classes = num_classes
-        self.num_features = self.embed_dim = embed_dim  # num_features for consistency with other models
+        self.num_features = self.embed_dim = embed_dim
         self.has_pos_embed = has_pos_embed
         dims = [i*32 for i in num_heads]
 
@@ -204,7 +213,7 @@ class ShuffleTransformer(nn.Module):
             self.pos_embed = nn.Parameter(data=get_sinusoid_encoding(n_position=num_patches, d_hid=embed_dim), requires_grad=False)
             self.pos_drop = nn.Dropout(p=drop_rate)
 
-        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, 4)]  # stochastic depth decay rule
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, 4)]
         self.stage1 = StageModule(layers[0], embed_dim, dims[0], num_heads[0], window_size=window_size, shuffle=shuffle,
                                   mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[0],
                                   relative_pos_embedding=relative_pos_embedding)
@@ -214,12 +223,11 @@ class ShuffleTransformer(nn.Module):
         self.stage3 = StageModule(layers[2], dims[1], dims[2], num_heads[2], window_size=window_size, shuffle=shuffle,
                                   mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[2],
                                   relative_pos_embedding=relative_pos_embedding)
-        self.stage4 = StageModule(layers[3], dims[2], dims[3], num_heads[3], window_size=window_size, shuffle=shuffle, 
+        self.stage4 = StageModule(layers[3], dims[2], dims[3], num_heads[3], window_size=window_size, shuffle=shuffle,
                                   mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale, drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[3],
                                   relative_pos_embedding=relative_pos_embedding)
 
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
-        # Classifier head
         self.head = nn.Linear(dims[3], num_classes) if num_classes > 0 else nn.Identity()
 
         self.apply(self._init_weights)
@@ -265,14 +273,27 @@ class ShuffleTransformer(nn.Module):
         x = torch.flatten(x, 1)
         return x
 
-    def forward(self, x):
-        x = self.forward_features(x)
-        x = self.head(x)
-        return x
+    def forward(self, x, labels=None):
+        """统一接口：返回 (logits, feat)，labels占位不使用"""
+        feat = self.forward_features(x)
+        logits = self.head(feat)
+        return logits, feat
+
+    def get_embedding(self, x):
+        """评估接口，L2归一化特征，兼容getrank1/geteer"""
+        self.eval()
+        with torch.no_grad():
+            feat = self.forward_features(x)
+            feat = F.normalize(feat, p=2, dim=1)
+        return feat
 
 
 if __name__ == '__main__':
-    input=torch.randn(1,3,224,224)
-    sft = ShuffleTransformer()
-    output=sft(input)
-    print(output.shape)
+    import torch.nn.functional as F
+    input=torch.randn(4,3,224,224)
+    sft = ShuffleTransformer(num_classes=600)
+    logits, feat = sft(input)
+    emb = sft.get_embedding(input)
+    print(f"logits shape: {logits.shape}")
+    print(f"feat shape: {feat.shape}")
+    print(f"embedding shape: {emb.shape}")
