@@ -543,3 +543,4 @@ if __name__ == "__main__":
     logits_train, feat_train = model(dummy_img, dummy_labels)
 
 
+    print("\n✅ Model forward pass test completed.")
